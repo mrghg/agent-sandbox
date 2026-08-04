@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+#
+# agent-sandbox-doctor -- check this host can run agent-sandbox, then prove
+# the confinement actually holds.
+#
+# Exits non-zero if any confinement check fails, so it is safe to run in CI.
+#
+# Usage: agent-sandbox-doctor [--quiet]
+
+set -uo pipefail
+
+QUIET=0
+[[ "${1:-}" == "--quiet" ]] && QUIET=1
+
+LAUNCHER="$(dirname "$(readlink -f "$0")")/agent-sandbox"
+PASS=0; FAIL=0; WARN=0
+
+ok()   { PASS=$((PASS+1)); [[ $QUIET -eq 1 ]] || printf '  \033[32mok\033[0m    %s\n' "$1"; }
+bad()  { FAIL=$((FAIL+1)); printf '  \033[31mFAIL\033[0m  %s\n' "$1"; }
+warn() { WARN=$((WARN+1)); printf '  \033[33mwarn\033[0m  %s\n' "$1"; }
+head_() { [[ $QUIET -eq 1 ]] || printf '\n\033[1m%s\033[0m\n' "$1"; }
+
+# ------------------------------------------------------------------ preflight
+head_ "Requirements"
+
+if command -v bwrap >/dev/null; then
+  ok "bubblewrap present ($(bwrap --version 2>/dev/null || echo 'version unknown'))"
+else
+  bad "bubblewrap not found -- install it (Debian/Ubuntu: apt install bubblewrap;"
+  echo "        Fedora/RHEL: dnf install bubblewrap; Arch: pacman -S bubblewrap)"
+fi
+
+if unshare -Ur true 2>/dev/null; then
+  ok "unprivileged user namespaces work"
+else
+  bad "unprivileged user namespaces are blocked -- agent-sandbox cannot work here."
+  echo "        Check: sysctl kernel.unprivileged_userns_clone (Debian) and"
+  echo "        /proc/sys/kernel/apparmor_restrict_unprivileged_userns (Ubuntu 24.04+)."
+  echo "        Both need to permit unprivileged userns. This requires an admin."
+fi
+
+[[ -x "$LAUNCHER" ]] && ok "launcher found at $LAUNCHER" \
+                     || bad "launcher not executable at $LAUNCHER"
+
+# ---------------------------------------------------------- host quirks (info)
+head_ "Host characteristics"
+
+if grep -q "^$(id -un):" /etc/passwd 2>/dev/null; then
+  ok "user is in /etc/passwd"
+else
+  ok "user is not in /etc/passwd (LDAP/AD/SSSD) -- launcher synthesises it"
+fi
+
+RESOLV="$(readlink -f /etc/resolv.conf 2>/dev/null)"
+if [[ "$RESOLV" == /etc/* ]]; then
+  ok "/etc/resolv.conf is a real file in /etc"
+else
+  ok "/etc/resolv.conf resolves to $RESOLV -- launcher binds it explicitly"
+fi
+
+AUTOFS="$(findmnt -rno TARGET,FSTYPE 2>/dev/null | awk '$2=="autofs" && $1 !~ /^\/(proc|sys)/ {print $1}')"
+if [[ -n "$AUTOFS" ]]; then
+  warn "autofs mount points present:$(echo " $AUTOFS" | tr '\n' ' ')"
+  echo "        A bind captures mount state at launch. If you mount a path under"
+  echo "        one of these, confirm it is populated INSIDE the sandbox, not just"
+  echo "        on the host. See README.md (Known limitations)."
+fi
+
+# ------------------------------------------------------------ confinement test
+head_ "Confinement self-test"
+
+if [[ $FAIL -gt 0 ]]; then
+  echo "  skipped -- requirements above must pass first"
+else
+  TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+  mkdir -p "$TMP/project" "$TMP/readonly/nested/deep"
+  echo "secret-canary" > "$TMP/readonly/nested/deep/data.txt"
+
+  OUT="$("$LAUNCHER" --ro "$TMP/readonly" "$TMP/project" /bin/bash -c '
+    probe() { printf "%s=%s\n" "$1" "$2"; }
+    [ -e "$HOME/../../etc/shadow" ] 2>/dev/null
+    ls /home >/dev/null 2>&1 && probe home_listable yes || probe home_listable no
+    cat ~/.ssh/id_rsa    >/dev/null 2>&1 && probe ssh_readable yes || probe ssh_readable no
+    ls /mnt              >/dev/null 2>&1 && probe mnt_visible   yes || probe mnt_visible   no
+    touch "'"$TMP/project"'/.w" 2>/dev/null && probe project_writable yes || probe project_writable no
+    touch "'"$TMP/readonly"'/.w"                   2>/dev/null && probe ro_root_writable  yes || probe ro_root_writable  no
+    touch "'"$TMP/readonly"'/nested/deep/.w"       2>/dev/null && probe ro_deep_writable  yes || probe ro_deep_writable  no
+    cat  "'"$TMP/readonly"'/nested/deep/data.txt" >/dev/null 2>&1 && probe ro_deep_readable yes || probe ro_deep_readable no
+    touch "$HOME/.w" 2>/dev/null && probe sbhome_writable yes || probe sbhome_writable no
+    getent hosts github.com >/dev/null 2>&1 && probe dns yes || probe dns no
+  ' 2>&1)"
+
+  get() { echo "$OUT" | sed -n "s/^$1=//p"; }
+
+  [[ "$(get ssh_readable)"     == no  ]] && ok "host ~/.ssh unreachable"          || bad "host ~/.ssh IS readable inside"
+  [[ "$(get mnt_visible)"      == no  ]] && ok "/mnt not visible"                 || bad "/mnt is visible inside"
+  [[ "$(get project_writable)" == yes ]] && ok "project directory writable"       || bad "project directory not writable"
+  [[ "$(get ro_root_writable)" == no  ]] && ok "--ro mount is read-only"          || bad "--ro mount IS WRITABLE"
+  [[ "$(get ro_deep_writable)" == no  ]] && ok "--ro read-only at depth 3"        || bad "--ro writable at depth (recursion broken)"
+  [[ "$(get ro_deep_readable)" == yes ]] && ok "--ro readable at depth 3"         || bad "--ro not readable at depth"
+  [[ "$(get sbhome_writable)"  == yes ]] && ok "sandbox HOME writable"            || bad "sandbox HOME not writable"
+  [[ "$(get dns)"              == yes ]] && ok "network reachable"                || warn "no DNS inside (offline host, or --no-net semantics changed)"
+
+  if [[ -e "$TMP/readonly/.w" || -e "$TMP/readonly/nested/deep/.w" ]]; then
+    bad "a write leaked through to the host read-only tree"
+  else
+    ok "no writes leaked to the host read-only tree"
+  fi
+fi
+
+# ----------------------------------------------------------------------- done
+printf '\n%d passed, %d failed, %d warnings\n' "$PASS" "$FAIL" "$WARN"
+[[ $FAIL -eq 0 ]]

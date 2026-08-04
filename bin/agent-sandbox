@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+#
+# agent-sandbox -- run a coding agent confined to directories you name.
+#
+# Uses bubblewrap (unprivileged user namespaces). Paths that are not bound in
+# simply do not exist inside the sandbox: not "permission denied", absent.
+# No root, no daemon, no container runtime.
+#
+# Usage:
+#   agent-sandbox [options] <project-dir> [command...]
+#
+# Options:
+#   --ro PATH     extra read-only bind mount (repeatable)
+#   --rw PATH     extra writable bind mount  (repeatable)
+#   --no-net      no network access at all
+#   --dry-run     print the bwrap invocation instead of running it
+#   -h, --help    this message
+#
+# Persistent mounts go in $AGENT_SANDBOX_ROOT/mounts.conf, one per line:
+#   ro /path/to/reference/data
+#   rw /path/to/shared/scratch
+# Blank lines and # comments are ignored. A leading ~ is expanded.
+#
+# The sandbox has its own HOME, so agent credentials and config never touch
+# your real ~. Your SSH keys are not mounted, which means the sandbox cannot
+# push by default. See README.md for how to grant scoped push access.
+#
+# No language toolchain is mounted unless you ask for one. To use a host conda,
+# pyenv, nvm or rustup install inside the sandbox, add `ro <dir>` to
+# mounts.conf and put its bin directory in EXTRA_PATH.
+#
+# Configuration: $AGENT_SANDBOX_ROOT/config is sourced if present. See
+# examples/config for the supported variables.
+
+set -euo pipefail
+
+SANDBOX_ROOT="${AGENT_SANDBOX_ROOT:-$HOME/agent-sandbox}"
+CONFIG="${AGENT_SANDBOX_CONFIG:-$SANDBOX_ROOT/config}"
+# shellcheck source=/dev/null
+[[ -f "$CONFIG" ]] && . "$CONFIG"
+
+TOOLS="$SANDBOX_ROOT/tools"
+SBHOME="$SANDBOX_ROOT/home"
+MOUNTS="$SANDBOX_ROOT/mounts.conf"
+
+usage() { sed -n '3,33p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+die()   { echo "agent-sandbox: $*" >&2; exit 1; }
+
+RO=() RW=() NET=1 DRYRUN=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --ro)      RO+=("$(realpath -e "$2")"); shift 2 ;;
+    --rw)      RW+=("$(realpath -e "$2")"); shift 2 ;;
+    --no-net)  NET=0; shift ;;
+    --dry-run) DRYRUN=1; shift ;;
+    -h|--help) usage 0 ;;
+    --)        shift; break ;;
+    -*)        echo "agent-sandbox: unknown option $1" >&2; usage 1 ;;
+    *)         break ;;
+  esac
+done
+
+[[ $# -ge 1 ]] || usage 1
+command -v bwrap >/dev/null || die "bwrap not found -- see README.md (Requirements)"
+
+PROJECT="$(realpath -e "$1")" || die "no such directory: $1"; shift
+[[ -d "$PROJECT" ]] || die "not a directory: $PROJECT"
+mkdir -p "$SBHOME" "$TOOLS/bin"
+
+# ---------------------------------------------------------------- mounts.conf
+if [[ -f "$MOUNTS" ]]; then
+  while read -r mode path _rest; do
+    [[ -z "${mode:-}" || "$mode" == \#* ]] && continue
+    path="${path/#\~/$HOME}"
+    [[ -e "$path" ]] || { echo "agent-sandbox: skipping missing $path" >&2; continue; }
+    case "$mode" in
+      ro) RO+=("$(realpath -e "$path")") ;;
+      rw) RW+=("$(realpath -e "$path")") ;;
+      *)  echo "agent-sandbox: bad mode '$mode' in $MOUNTS (expected ro or rw)" >&2 ;;
+    esac
+  done < "$MOUNTS"
+fi
+
+# --------------------------------------------------------------- passwd/group
+# On hosts using LDAP/AD/SSSD the user is not in /etc/passwd, and the nss
+# socket is unreachable inside the namespace. Synthesise minimal files so git
+# and other tools can resolve the current user. The overflow GID is included
+# because unmapped supplementary groups render as it inside a user namespace,
+# and tools like `groups` warn noisily when it has no name.
+TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+OVERFLOW_GID="$(cat /proc/sys/kernel/overflowgid 2>/dev/null || echo 65534)"
+UNAME="$(id -un)"; UID_N="$(id -u)"; GID_N="$(id -g)"
+GNAME="$(id -gn 2>/dev/null || echo "$GID_N")"
+
+printf 'root:x:0:0:root:/root:/bin/bash\n%s:x:%s:%s::%s:/bin/bash\n' \
+  "$UNAME" "$UID_N" "$GID_N" "$SBHOME" > "$TMPD/passwd"
+{ printf 'root:x:0:\n%s:x:%s:\n' "$GNAME" "$GID_N"
+  [[ "$GID_N" != "$OVERFLOW_GID" ]] && printf 'nogroup:x:%s:\n' "$OVERFLOW_GID"
+} > "$TMPD/group"
+
+# ------------------------------------------------------------------ base tree
+ARGS=(--ro-bind /usr /usr --ro-bind /etc /etc)
+
+# Handle both merged-/usr (symlinks) and split-/usr (real dirs) layouts, and
+# skip what this architecture does not have (e.g. /lib64 is absent on arm64).
+for d in /bin /sbin /lib /lib32 /lib64 /libx32; do
+  if [[ -L "$d" ]]; then
+    ARGS+=(--symlink "$(readlink "$d")" "$d")
+  elif [[ -d "$d" ]]; then
+    ARGS+=(--ro-bind "$d" "$d")
+  fi
+done
+
+ARGS+=(
+  --ro-bind "$TMPD/passwd" /etc/passwd
+  --ro-bind "$TMPD/group"  /etc/group
+  --proc /proc
+  --dev /dev
+  --tmpfs /tmp
+  --bind "$SBHOME" "$SBHOME"
+  --ro-bind "$TOOLS" "$TOOLS"
+  --bind "$PROJECT" "$PROJECT"
+)
+
+# On systemd-resolved hosts /etc/resolv.conf is a symlink into /run, which is
+# not mounted here -- bind the real file or DNS silently fails inside.
+RESOLV="$(readlink -f /etc/resolv.conf 2>/dev/null || true)"
+if [[ $NET -eq 1 && -n "$RESOLV" && -f "$RESOLV" && "$RESOLV" != /etc/* ]]; then
+  ARGS+=(--ro-bind "$RESOLV" /etc/resolv.conf)
+fi
+
+for p in ${RO[@]+"${RO[@]}"}; do ARGS+=(--ro-bind "$p" "$p"); done
+for p in ${RW[@]+"${RW[@]}"}; do ARGS+=(--bind    "$p" "$p"); done
+
+SBPATH="$TOOLS/bin:$SBHOME/bin:$SBHOME/.local/bin:$SBHOME/.opencode/bin"
+SBPATH="$SBPATH:/usr/local/bin:/usr/bin:/bin"
+[[ -n "${EXTRA_PATH:-}" ]] && SBPATH="$EXTRA_PATH:$SBPATH"
+
+ARGS+=(
+  --setenv HOME "$SBHOME"
+  --setenv PATH "$SBPATH"
+  --setenv AGENT_SANDBOX 1
+  --setenv PS1 '[sandbox] \w\$ '
+  --unshare-all
+  --hostname agent-sandbox
+  --die-with-parent
+  --chdir "$PROJECT"
+)
+[[ $NET -eq 1 ]] && ARGS+=(--share-net)
+
+if [[ $DRYRUN -eq 1 ]]; then
+  printf 'bwrap'; printf ' %q' "${ARGS[@]}" "${@:-/bin/bash}"; printf '\n'
+  exit 0
+fi
+
+exec bwrap "${ARGS[@]}" "${@:-/bin/bash}"

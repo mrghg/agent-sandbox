@@ -1,0 +1,34 @@
+# agent-sandbox configuration.
+# Copied to $AGENT_SANDBOX_ROOT/config on install. Sourced by the launcher as
+# a bash script, so it can contain any shell, but keep it to plain assignments.
+
+# Prepended to PATH inside the sandbox. For extra tool directories you manage
+# yourself; anything referenced here must also be mounted (see mounts.conf).
+#EXTRA_PATH="$HOME/agent-sandbox/tools/extra/bin"
+
+# ---------------------------------------------------------------- toolchains
+#
+# No package manager or language toolchain is mounted unless you ask for one.
+# Pick whichever you use; the mechanism is the same for all of them. Two steps:
+# mount the install directory in mounts.conf, then put its bin directory here.
+#
+#   conda / mamba     ro ~/miniforge3     EXTRA_PATH="$HOME/miniforge3/condabin"
+#   pyenv             ro ~/.pyenv         EXTRA_PATH="$HOME/.pyenv/bin"
+#   nvm               ro ~/.nvm           EXTRA_PATH="$HOME/.nvm/versions/node/<v>/bin"
+#   rustup / cargo    ro ~/.cargo         EXTRA_PATH="$HOME/.cargo/bin"
+#   spack             ro /opt/spack       EXTRA_PATH="/opt/spack/bin"
+#
+# Mount more than one by listing several `ro` lines and joining the bin
+# directories with colons:
+#
+#   EXTRA_PATH="$HOME/miniforge3/condabin:$HOME/.cargo/bin"
+#
+# A read-only mount means the toolchain is usable but not mutable: with conda,
+# `conda activate` works while `conda install` and `pip install` fail. That is
+# usually what you want, since it stops the agent damaging environments your
+# host work depends on. Have it create environments inside the project instead
+# (`uv venv`, or `micromamba create -p ./env` if you installed micromamba with
+# `install.sh --tools micromamba`).
+#
+# To allow mutation anyway, use `rw` instead of `ro` in mounts.conf and accept
+# that the agent can then modify every environment in that directory.

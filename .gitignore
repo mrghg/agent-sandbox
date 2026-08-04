@@ -1,0 +1,21 @@
+# Nothing from a live sandbox should ever land in this repo.
+# The sandbox root lives at ~/agent-sandbox by default, outside the working
+# tree, but guard against someone pointing AGENT_SANDBOX_ROOT in here.
+#
+# These are anchored with a leading / on purpose: unanchored, `config` and
+# `mounts.conf` would also match examples/config and examples/mounts.conf,
+# which are tracked files.
+/agent-sandbox-root/
+/home/
+/tools/
+/config
+/mounts.conf
+*.env
+.env
+
+# Editor / OS noise
+.DS_Store
+*.swp
+
+# Agent-facing notes, kept out of the published repo for now.
+AGENTS.md
